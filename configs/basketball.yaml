@@ -1,0 +1,8 @@
+# basketball.yaml
+path: 'C:/Users/arthu/Documents/ECE 5554 - Computer Vision/ece-5554-final-project/data/basketball_dataset'
+train: images/train
+val: images/val
+
+names:
+  0: basketball
+  1: rim

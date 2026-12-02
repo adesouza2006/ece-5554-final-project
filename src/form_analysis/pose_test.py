@@ -323,8 +323,14 @@ torso_lean = torso_ang[knee_ind]
 #and finding the smallest y-value (when the shooting wrist is the highest)
 #also noting down the index of that y-value as that frame also has the elbow bend,
 #torso lean, and toe height that will be used for analysis
+if index >= len(wrist_y):
+    index = 0
+if not wrist_y:
+    raise ValueError("No pose landmarks detected in the clip.")
+
 wrist_ind = index
 wrist_y_min = 1
+
 for i in range(index, len(wrist_y)):
     if wrist_y[i] < wrist_y_min:
         wrist_y_min = wrist_y[i]

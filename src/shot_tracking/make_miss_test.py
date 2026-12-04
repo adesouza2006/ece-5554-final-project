@@ -1,0 +1,126 @@
+from ultralytics import YOLO
+from pathlib import Path
+
+#loading the trained yolo model (class 0 = basketball, class 1 = rim)
+model = YOLO("weights.pt")
+project_root = Path(__file__).resolve().parents[2]
+
+#lists for the ball center at each frame
+#if the ball isn't found in a frame, None is appended so the indices still line up w/ the frames
+ball_x = []
+ball_y = []
+
+#lists for the rim box sides at each frame (only when yolo is sure it's the rim)
+rim_left = []
+rim_top = []
+rim_right = []
+rim_bottom = []
+
+#only keeping the rim if yolo's confidence is above this
+rim_threshold = 0.5
+
+#runs yolo on each frame of the video
+#stream=True gives back one frame's result at a time
+results = model.predict(
+    source=str(project_root / "data" / "raw" / "airball_test.mp4"),
+    stream=True,
+    verbose=False,
+)
+
+for result in results:
+
+    #going through every box yolo found in this frame and keeping the most
+    #confident basketball and rim
+    ball_conf = 0
+    ball_box = None
+    rim_conf = 0
+    rim_box = None
+
+    for box in result.boxes:
+        cls = int(box.cls[0])
+        conf = float(box.conf[0])
+
+        #corners of the box in pixels (top left x, top left y, bottom right x, bottom right y)
+        x1, y1, x2, y2 = box.xyxy[0].tolist()
+
+        if cls == 0 and conf > ball_conf:
+            ball_conf = conf
+            ball_box = [x1, y1, x2, y2]
+
+        if cls == 1 and conf > rim_conf:
+            rim_conf = conf
+            rim_box = [x1, y1, x2, y2]
+
+    #appending the center of the ball for this frame
+    if ball_box is not None:
+        ball_x.append((ball_box[0] + ball_box[2]) / 2)
+        ball_y.append((ball_box[1] + ball_box[3]) / 2)
+    else:
+        ball_x.append(None)
+        ball_y.append(None)
+
+    #appending the rim box sides if yolo is sure it's the rim
+    if rim_box is not None and rim_conf > rim_threshold:
+        rim_left.append(rim_box[0])
+        rim_top.append(rim_box[1])
+        rim_right.append(rim_box[2])
+        rim_bottom.append(rim_box[3])
+
+#finding the avg. rim position for the whole clip
+#since the camera doesn't move, the rim stays in the same place
+if len(rim_left) == 0:
+    raise ValueError("No rim found in the clip.")
+
+total = 0
+for x in rim_left:
+    total = total + x
+rim_left_val = total / len(rim_left)
+
+total = 0
+for y in rim_top:
+    total = total + y
+rim_top_val = total / len(rim_top)
+
+total = 0
+for x in rim_right:
+    total = total + x
+rim_right_val = total / len(rim_right)
+
+total = 0
+for y in rim_bottom:
+    total = total + y
+rim_bottom_val = total / len(rim_bottom)
+
+#traversing through all the ball centers to see if the ball goes into the rim from the top
+#and comes out the bottom
+#higher = smaller y, so the ball is above the rim when its y-val. is smaller than the rim's top
+#the ball also has to be b/w the left and right sides of the rim
+#frames where the ball wasn't found (None) are skipped
+above_rim = False
+outcome = "miss"
+make_ind = -1
+
+for i in range(len(ball_y)):
+    if ball_y[i] is None:
+        continue
+
+    inside_rim = ball_x[i] > rim_left_val and ball_x[i] < rim_right_val
+
+    #the ball comes in on an arc so when it's above the rim it's usually still off to the side
+    #giving extra room on each side (half the rim's width) just for the above check
+    rim_margin = (rim_right_val - rim_left_val) / 2
+    near_rim = ball_x[i] > rim_left_val - rim_margin and ball_x[i] < rim_right_val + rim_margin
+
+    #ball is above the rim and close to it
+    if near_rim and ball_y[i] < rim_top_val:
+        above_rim = True
+
+    #ball was above the rim before and now it's below the rim while still lined up with it
+    if above_rim and inside_rim and ball_y[i] > rim_bottom_val:
+        outcome = "make"
+        make_ind = i
+        break
+
+print("rim box: ", rim_left_val, rim_top_val, rim_right_val, rim_bottom_val)
+print("index: ", make_ind)
+print("outcome: ", outcome)

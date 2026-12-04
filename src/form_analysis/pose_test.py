@@ -27,6 +27,209 @@ options = PoseLandmarkerOptions(
 )
 
 
+#finding every shot in the video
+#each shot has a release where the shooting wrist goes above the nose, so every group of frames in a row
+#where the wrist is above the nose is one shot, and the release is the frame in that group where the wrist
+#is the highest (smallest y-val. b/c higher = smaller y)
+#if two releases are less than 2 sec. apart they're the same shot (wrist wobbling at the top), so only
+#the higher one is kept
+#frames where no person was found (None) are skipped
+def find_releases(wrist_y, nose_y, fps):
+    releases = []
+    min_gap = int(fps * 2)
+
+    in_shot = False
+    best_ind = -1
+    best_y = 1
+
+    for i in range(len(wrist_y)):
+        above_nose = wrist_y[i] is not None and nose_y[i] is not None and wrist_y[i] < nose_y[i]
+
+        if above_nose:
+            #start of a new group, or the wrist is higher than before in this group
+            if not in_shot or wrist_y[i] < best_y:
+                best_y = wrist_y[i]
+                best_ind = i
+            in_shot = True
+
+        elif in_shot:
+            #end of the group, saving its release
+            releases.append(best_ind)
+            in_shot = False
+            best_y = 1
+
+    #if the video ends while the wrist is still above the nose
+    if in_shot:
+        releases.append(best_ind)
+
+    #keeping only releases that are at least 2 sec. apart (keeping the higher wrist)
+    kept = []
+    for r in releases:
+        if len(kept) > 0 and r - kept[-1] < min_gap:
+            if wrist_y[r] < wrist_y[kept[-1]]:
+                kept[-1] = r
+        else:
+            kept.append(r)
+
+    #if the wrist never went above the nose (ex. a very low release), using the highest wrist
+    #in the whole clip as the one shot so the clip still gets analyzed
+    if len(kept) == 0:
+        wrist_y_min = 1
+        for i in range(len(wrist_y)):
+            if wrist_y[i] is not None and wrist_y[i] < wrist_y_min:
+                wrist_y_min = wrist_y[i]
+                best_ind = i
+        if best_ind != -1:
+            kept.append(best_ind)
+
+    return kept
+
+
+#checking the form of ONE shot using its release frame
+#returns "good" or "bad" and the lines of text for the results window
+def check_shot(wrist_ind, shot_num, knee_bend_ang, elbow_bend_ang, foot_index_y, torso_ang,
+               wrist_y, nose_y, shoulder_y, torso_len, fps, height):
+
+    release_elbow = elbow_bend_ang[wrist_ind]
+    release_torso = torso_ang[wrist_ind]
+
+    #finding the setup frame
+    #the deepest crouch (smallest knee angle) right before the release is the setup position
+    #only looking at the frames in a window before the release (2 sec.) so a crouch from
+    #dribbling or stepping into the shot (or the last shot's landing) isn't picked by mistake
+    window_frames = int(fps * 2)
+    start = wrist_ind - window_frames
+    if start < 0:
+        start = 0
+
+    #traversing through the knee bend angle values in the window and finding the smallest angle
+    #frames where no person was found (None) are skipped
+    knee_ind = wrist_ind
+    knee_ang_min = 180
+    for i in range(start, wrist_ind + 1):
+        if knee_bend_ang[i] is None:
+            continue
+        if knee_bend_ang[i] < knee_ang_min:
+            knee_ang_min = knee_bend_ang[i]
+            knee_ind = i
+
+    elbow_ang = elbow_bend_ang[knee_ind]
+    torso_lean = torso_ang[knee_ind]
+
+    #determining the jump height
+    #at the setup (deepest crouch) the feet are on the floor, so the index toe y-val. around that frame
+    #is used as the floor
+    #averaging a few frames around the setup (2 before and 2 after) so one shaky frame doesn't throw it off
+    total = 0
+    num = 0
+    for i in range(knee_ind - 2, knee_ind + 3):
+        if i >= 0 and i < len(foot_index_y) and foot_index_y[i] is not None:
+            total = total + foot_index_y[i]
+            num = num + 1
+    base_val = total / num
+
+    #finding height by subtracting the index toe pos. vals. at the release frame from the base_val.
+    #then converting to pixels so it's in the same units as the torso length
+    jump_dist = (base_val - foot_index_y[wrist_ind]) * height
+
+    #finding jump height in terms of torso length so it works no matter how far
+    #the player is from the camera or how tall they are
+    jump_height = jump_dist / torso_len[wrist_ind]
+
+    #finding how high the shooting wrist is above the shoulder at release
+    #shoulder y minus wrist y b/c higher = smaller y (positive means the wrist is above the shoulder)
+    #converting to pixels and dividing by torso length so it's scaled like the jump height
+    wrist_dist = (shoulder_y[wrist_ind] - wrist_y[wrist_ind]) * height
+    wrist_above_shoulder = wrist_dist / torso_len[wrist_ind]
+
+    #traversing through all the frames from the release and counting how many frames the
+    #player holds their follow-through (arm stays straight and wrist stays above the shoulder)
+    #once the elbow angle goes under 160 deg., the wrist drops below the shoulder, or the person
+    #isn't found, the follow-through is over so it stops counting
+    follow_frames = 0
+    for i in range(wrist_ind, len(elbow_bend_ang)):
+        if elbow_bend_ang[i] is None:
+            break
+        if elbow_bend_ang[i] >= 160 and wrist_y[i] < shoulder_y[i]:
+            follow_frames = follow_frames + 1
+        else:
+            break
+
+    print("----- shot " + str(shot_num) + " -----")
+    print("setup form")
+    print("index: ", knee_ind)
+    print("knee angle", knee_ang_min)
+    print("elbow angle", elbow_ang)
+    print("torso angle", torso_lean)
+
+    print("release form")
+    print("index: ", wrist_ind)
+    print("elbow angle at release", release_elbow)
+    print("torso angle at release", release_torso)
+    print("jump height", jump_height)
+    print("wrist height above shoulder", wrist_above_shoulder)
+    print("follow-through frames", follow_frames)
+
+    #checking release height: shooting wrist should be above the nose at release
+    #higher = smaller y
+    if wrist_y[wrist_ind] < nose_y[wrist_ind]:
+        print("release height: wrist above nose")
+    else:
+        print("release height: wrist not above nose")
+
+    #core checks (all 3 have to pass)
+    #using if-statements and going through each value and comparing to threshold vals. from rubric
+    req_count = 0
+
+    if elbow_ang >= 75 and elbow_ang <= 105:
+        req_count = req_count + 1
+
+    if torso_lean < 20 and release_torso < 20:
+        req_count = req_count + 1
+
+    if jump_height >= 0.05:
+        req_count = req_count + 1
+
+    #other checks (at least 2 have to pass)
+    #using if-statements and going through each value and comparing to threshold vals. from rubric
+    count = 0
+
+    if knee_ang_min < 150:
+        count = count + 1
+
+    if release_elbow >= 160:
+        count = count + 1
+
+    if wrist_y[wrist_ind] < nose_y[wrist_ind]:
+        count = count + 1
+
+    if follow_frames >= 9:
+        count = count + 1
+
+    print("core:", req_count, "/ 3 pass")
+    print("other:", count, "/ 4 pass")
+
+    if req_count == 3 and count >= 2:
+        form = "good"
+        print("Good Form")
+    else:
+        form = "bad"
+        print("Bad Form")
+
+    #saving the results as lines of text so they can be shown in the results window
+    form_lines = []
+    form_lines.append("SHOT " + str(shot_num) + " - setup frame " + str(knee_ind) + ", release frame " + str(wrist_ind))
+    form_lines.append("  knee: " + str(round(knee_ang_min, 1)) + "  elbow: " + str(round(elbow_ang, 1))
+                      + "  torso: " + str(round(torso_lean, 1)) + " deg")
+    form_lines.append("  release elbow: " + str(round(release_elbow, 1)) + "  release torso: "
+                      + str(round(release_torso, 1)) + " deg")
+    form_lines.append("  jump: " + str(round(jump_height, 2)) + "  wrist above shoulder: "
+                      + str(round(wrist_above_shoulder, 2)) + "  follow-through: " + str(follow_frames))
+    form_lines.append("  core: " + str(req_count) + "/3  other: " + str(count) + "/4  FORM: " + form)
+
+    return form, form_lines
+
+
 def analyze_form(video_path, shooting_side):
     #reads in video file and uses the model to display points for "body locations"
     # Open the video file
@@ -99,17 +302,18 @@ def analyze_form(video_path, shooting_side):
     height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
 
     #getting the frame rate (frames per sec.) to know how many frames are in 2 sec.
-    #source: https://docs.opencv.org/4.13.0/d4/d15/group__videoio__flags__base.html#ggaeb8dd9c89c10a5c63c139bf7c4f5704dab26d2ba37086662261148e9fe93eecad
+    #source: https://docs.opencv.org/4.x/d4/d15/group__videoio__flags__base.html
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps == 0:
         fps = 30
 
+    #decoding frames (acceptable input form for pose landmarker)
+
     #making the video window and putting it in the same spot on the screen as the shot video
-    #source: https://docs.opencv.org/4.13.0/d7/dfc/group__highgui.html#ga8d86b207f7211250dbe6e28f76307ffb
+    #source: https://docs.opencv.org/4.x/d7/dfc/group__highgui.html
     cv2.namedWindow("Annotated video")
     cv2.moveWindow("Annotated video", 50, 50)
 
-    #decoding frames (acceptable input form for pose landmarker)
     with PoseLandmarker.create_from_options(options) as landmarker:
         while True:
 
@@ -260,6 +464,18 @@ def analyze_form(video_path, shooting_side):
                 #and wrist height so body size and distance from the camera don't matter
                 torso_len.append(torso_mag_a)
 
+            #if no person was found in this frame, appending None to every list so the index
+            #still means the same frame here and in the shot part (yolo appends something every frame)
+            else:
+                knee_bend_ang.append(None)
+                elbow_bend_ang.append(None)
+                torso_ang.append(None)
+                foot_index_y.append(None)
+                wrist_y.append(None)
+                nose_y.append(None)
+                shoulder_y.append(None)
+                torso_len.append(None)
+
             #annotating frame
             annotated_frame = draw_landmarks_on_video(rgb_frame, result)
 
@@ -301,158 +517,23 @@ def analyze_form(video_path, shooting_side):
 
 
     #making sure a person was found in enough frames to analyze
-    if len(foot_index_y) < 10:
-        raise ValueError("Person was only found in " + str(len(foot_index_y)) + " frames, not enough to analyze.")
+    found = 0
+    for y in foot_index_y:
+        if y is not None:
+            found = found + 1
+    if found < 10:
+        raise ValueError("Person was only found in " + str(found) + " frames, not enough to analyze.")
 
-    #finding the release frame first
-    #traversing through all the wrist y-values in the whole clip and finding the smallest y-value
-    #(when the shooting wrist is the highest), this doesn't depend on where the floor is
-    #so it still works if the player is moving or the camera moves a little
-    #also noting down the index of that y-value as that frame also has the elbow bend,
-    #torso lean, and toe height that will be used for analysis
-    wrist_ind = 0
-    wrist_y_min = 1
-    for i in range(len(wrist_y)):
-        if wrist_y[i] < wrist_y_min:
-            wrist_y_min = wrist_y[i]
-            wrist_ind = i
+    #finding every shot (release frame) in the video
+    releases = find_releases(wrist_y, nose_y, fps)
+    print("shots found:", len(releases), "at frames", releases)
 
-    release_elbow = elbow_bend_ang[wrist_ind]
-    release_torso = torso_ang[wrist_ind]
+    #checking the form of each shot and saving the results
+    #each shot is saved as a dictionary w/ its release frame, form result, and lines of text
+    shots = []
+    for s in range(len(releases)):
+        form, form_lines = check_shot(releases[s], s + 1, knee_bend_ang, elbow_bend_ang, foot_index_y, torso_ang,
+                                      wrist_y, nose_y, shoulder_y, torso_len, fps, height)
+        shots.append({"release": releases[s], "form": form, "lines": form_lines})
 
-    #finding the setup frame
-    #the deepest crouch (smallest knee angle) right before the release is the setup position
-    #only looking at the frames in a window before the release (2 sec.) so a crouch from
-    #dribbling or stepping into the shot earlier in the clip isn't picked by mistake
-    window_frames = int(fps * 2)
-    start = wrist_ind - window_frames
-    if start < 0:
-        start = 0
-
-    #traversing through the knee bend angle values in the window and finding the smallest angle
-    #also noting down the index of that angle as that frame also has the elbow bend
-    #and torso lean that will be used for analysis
-    knee_ind = start
-    knee_ang_min = 180
-    for i in range(start, wrist_ind + 1):
-        if knee_bend_ang[i] < knee_ang_min:
-            knee_ang_min = knee_bend_ang[i]
-            knee_ind = i
-
-    elbow_ang = elbow_bend_ang[knee_ind]
-    torso_lean = torso_ang[knee_ind]
-
-    #determining the jump height
-    #at the setup (deepest crouch) the feet are on the floor, so the index toe y-val. around that frame
-    #is used as the floor instead of the first frames of the clip
-    #averaging a few frames around the setup (2 before and 2 after) so one shaky frame doesn't throw it off
-    total = 0
-    num = 0
-    for i in range(knee_ind - 2, knee_ind + 3):
-        if i >= 0 and i < len(foot_index_y):
-            total = total + foot_index_y[i]
-            num = num + 1
-    base_val = total / num
-
-    #finding height by subtracting the index toe pos. vals. at the release frame from the base_val.
-    #then converting to pixels so it's in the same units as the torso length
-    jump_dist = (base_val - foot_index_y[wrist_ind]) * height
-
-    #finding jump height in terms of torso length so it works no matter how far
-    #the player is from the camera or how tall they are
-    jump_height = jump_dist / torso_len[wrist_ind]
-
-    #finding how high the shooting wrist is above the shoulder at release
-    #shoulder y minus wrist y b/c higher = smaller y (positive means the wrist is above the shoulder)
-    #converting to pixels and dividing by torso length so it's scaled like the jump height
-    wrist_dist = (shoulder_y[wrist_ind] - wrist_y[wrist_ind]) * height
-    wrist_above_shoulder = wrist_dist / torso_len[wrist_ind]
-
-    #traversing through all the frames from the release until the end and counting how many
-    #frames the player holds their follow-through (arm stays straight and wrist stays above the shoulder)
-    #once the elbow angle goes under 160 deg. or the wrist drops below the shoulder, the
-    #follow-through is over so it stops counting
-    follow_frames = 0
-    for i in range(wrist_ind, len(elbow_bend_ang)):
-        if elbow_bend_ang[i] >= 160 and wrist_y[i] < shoulder_y[i]:
-            follow_frames = follow_frames + 1
-        else:
-            break
-
-    print("setup form")
-    print("index: ", knee_ind)
-    print("knee angle", knee_ang_min)
-    print("elbow angle", elbow_ang)
-    print("torso angle", torso_lean)
-
-    print("release form")
-    print("index: ", wrist_ind)
-    print("elbow angle at release", release_elbow)
-    print("torso angle at release", release_torso)
-    print("jump height", jump_height)
-    print("wrist height above shoulder", wrist_above_shoulder)
-    print("follow-through frames", follow_frames)
-
-    #checking release height: shooting wrist should be above the nose at release
-    #higher = smaller y
-    if wrist_y[wrist_ind] < nose_y[wrist_ind]:
-        print("release height: wrist above nose")
-    else:
-        print("release height: wrist not above nose")
-
-    #core checks (all 3 have to pass)
-    #using if-statements and going through each value and comparing to threshold vals. from rubric
-    req_count = 0
-
-    if elbow_ang >= 75 and elbow_ang <= 105:
-        req_count = req_count + 1
-
-    if torso_lean < 20 and release_torso < 20:
-        req_count = req_count + 1
-
-    if jump_height >= 0.05:
-        req_count = req_count + 1
-
-    #other checks (at least 2 have to pass)
-    #using if-statements and going through each value and comparing to threshold vals. from rubric
-    count = 0
-
-    if knee_ang_min < 150:
-        count = count + 1
-
-    if release_elbow >= 160:
-        count = count + 1
-
-    if wrist_y[wrist_ind] < nose_y[wrist_ind]:
-        count = count + 1
-
-    if follow_frames >= 9:
-        count = count + 1
-
-    print("core:", req_count, "/ 3 pass")
-    print("other:", count, "/ 4 pass")
-
-    if req_count == 3 and count >= 2:
-        form = "good"
-        print("Good Form")
-    else:
-        form = "bad"
-        print("Bad Form")
-
-    #saving the results as lines of text so they can be shown in the results window
-    form_lines = []
-    form_lines.append("SETUP (frame " + str(knee_ind) + ")")
-    form_lines.append("  knee angle: " + str(round(knee_ang_min, 1)) + " deg")
-    form_lines.append("  elbow angle: " + str(round(elbow_ang, 1)) + " deg")
-    form_lines.append("  torso angle: " + str(round(torso_lean, 1)) + " deg")
-    form_lines.append("RELEASE (frame " + str(wrist_ind) + ")")
-    form_lines.append("  elbow angle: " + str(round(release_elbow, 1)) + " deg")
-    form_lines.append("  torso angle: " + str(round(release_torso, 1)) + " deg")
-    form_lines.append("  jump height: " + str(round(jump_height, 2)) + " torso lengths")
-    form_lines.append("  wrist above shoulder: " + str(round(wrist_above_shoulder, 2)) + " torso lengths")
-    form_lines.append("  follow-through: " + str(follow_frames) + " frames")
-    form_lines.append("core: " + str(req_count) + " / 3 pass")
-    form_lines.append("other: " + str(count) + " / 4 pass")
-    form_lines.append("FORM: " + form)
-
-    return form, form_lines
+    return shots, fps

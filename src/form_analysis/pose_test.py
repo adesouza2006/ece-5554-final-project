@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import cv2
 import mediapipe as mp
@@ -21,7 +23,9 @@ PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
 
 options = PoseLandmarkerOptions(
-    base_options=BaseOptions(model_asset_path="pose_landmarker_heavy.task"),
+    base_options=BaseOptions(model_asset_path=str(
+        Path(__file__).resolve().parents[2] / "pose_landmarker_heavy.task"
+    )),
     running_mode=VisionRunningMode.VIDEO,
     num_poses=1,
 )
@@ -230,7 +234,8 @@ def check_shot(wrist_ind, shot_num, knee_bend_ang, elbow_bend_ang, foot_index_y,
     return form, form_lines
 
 
-def analyze_form(video_path, shooting_side):
+def analyze_form(video_path, shooting_side, *, display=True):
+    """Return (shots, fps), or None if the user quits the pose preview."""
     #reads in video file and uses the model to display points for "body locations"
     # Open the video file
     #source: https://opencv.org/reading-and-writing-videos-using-opencv/
@@ -311,8 +316,11 @@ def analyze_form(video_path, shooting_side):
 
     #making the video window and putting it in the same spot on the screen as the shot video
     #source: https://docs.opencv.org/4.x/d7/dfc/group__highgui.html
-    cv2.namedWindow("Annotated video")
-    cv2.moveWindow("Annotated video", 50, 50)
+    window_name = "Annotated video (Q to quit)"
+    quit_requested = False
+    if display:
+        cv2.namedWindow(window_name)
+        cv2.moveWindow(window_name, 50, 50)
 
     with PoseLandmarker.create_from_options(options) as landmarker:
         while True:
@@ -476,6 +484,9 @@ def analyze_form(video_path, shooting_side):
                 shoulder_y.append(None)
                 torso_len.append(None)
 
+            if not display:
+                continue
+
             #annotating frame
             annotated_frame = draw_landmarks_on_video(rgb_frame, result)
 
@@ -502,8 +513,11 @@ def analyze_form(video_path, shooting_side):
             
             #showing frames with annotations (pose landmarks)
             #source: https://opencv.org/read-display-and-write-an-image-using-opencv/
-            cv2.imshow("Annotated video", annotated_frame)
-            cv2.waitKey(1)  # Wait for a key press to close the window
+            cv2.imshow(window_name, annotated_frame)
+            # Briefly process window events and check for a quit key.
+            if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
+                quit_requested = True
+                break
 
 
             # #testing
@@ -511,9 +525,13 @@ def analyze_form(video_path, shooting_side):
             # print(timestamp_ms, len(result.pose_landmarks))
             
 
-    cv2.destroyAllWindows()  # Close the window 
+    if display:
+        cv2.destroyAllWindows()
     # Release the video capture object
     cap.release()
+
+    if quit_requested:
+        return None
 
 
     #making sure a person was found in enough frames to analyze

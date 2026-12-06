@@ -1,89 +1,104 @@
-import numpy as np
-import cv2
+"""Combine pose analysis and shot tracking for a single video."""
+
+import sys
 from pathlib import Path
 
-from src.form_analysis.pose_test import analyze_form
-from src.shot_tracking.make_miss_test import detect_outcome
+# Support running the file directly from the IDE as well as with python -m.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-#finding the main project folder from this file's location (src/classification -> 2 folders up)
-#so the video path works no matter where the program is run from
-#source: https://docs.python.org/3/library/pathlib.html
-project_root = Path(__file__).resolve().parents[2]
+from src.shot_tracking.shot_tracker import parse_tracking_args, run_tracking
 
-video_name = input("Enter the video file name (in data/raw): ")
-video_path = str(project_root / "data" / "raw" / video_name.strip())
-print("video path:", video_path)
 
-#maps for left and right body parts (landmark index numbers)
-#odd = left side, even = right side
-left = {"shoulder": 11, "elbow": 13, "wrist": 15, "hip": 23, "knee": 25, "ankle": 27, "heel": 29, "foot_index": 31}
-right = {"shoulder": 12, "elbow": 14, "wrist": 16, "hip": 24, "knee": 26, "ankle": 28, "heel": 30, "foot_index": 32}
+SHOOTING_LANDMARKS = {
+    "left": {"shoulder": 11, "elbow": 13, "wrist": 15, "hip": 23, "knee": 25,
+             "ankle": 27, "heel": 29, "foot_index": 31},
+    "right": {"shoulder": 12, "elbow": 14, "wrist": 16, "hip": 24, "knee": 26,
+              "ankle": 28, "heel": 30, "foot_index": 32},
+}
 
-#asking user which arm the player shoots with (right/left)
-#and is not case sensitive
-shooting_side = {}
-while True:
-    answer = input("Is the player shooting with the right or left arm? Enter R or L: ")
-    answer = answer.strip().upper()
-    if answer == "R":
-        shooting_side = right
-        print("shooting side: right")
-        break
-    elif answer == "L":
-        shooting_side = left
-        print("shooting side: left")
-        break
-    else:
-        print("Please enter R or L.")
 
-#calling the functions that analyze player form and analyze if the ball goes in or not
-#the pose part finds every shot (release frame) in the video and checks the form of each one
-#the shot part uses those release frames to check make/miss for each shot
-shots, fps = analyze_form(video_path, shooting_side)
+def match_attempts(shots, attempts, fps):
+    """Pair each tracked attempt to at most one pose release using video frames."""
+    matches = {}
+    previous_end = -1
+    # Release can precede the ball crossing the expanded shooter boundary.
+    lead_frames = round(0.5 * fps)
+    for attempt in attempts:
+        start = attempt["start_frame"]
+        end = attempt["end_frame"]
+        earliest = max(previous_end + 1, start - lead_frames)
+        candidates = [
+            index for index, shot in enumerate(shots)
+            if index not in matches and earliest <= shot["release"] <= end
+        ]
+        if candidates:
+            index = min(candidates, key=lambda i: abs(shots[i]["release"] - start))
+            matches[index] = attempt
+        previous_end = end
+    return matches
 
-releases = []
-for shot in shots:
-    releases.append(shot["release"])
 
-outcomes, outcome_lines = detect_outcome(video_path, releases, fps)
+def result_lines(shots, attempts, fps):
+    matches = match_attempts(shots, attempts, fps)
+    lines = []
+    for index, shot in enumerate(shots):
+        attempt = matches.get(index)
+        outcome = attempt["outcome"] if attempt else "uncertain"
+        category = f"{shot['form'].capitalize()} {outcome}" if outcome in ("make", "miss") else "Uncertain"
+        print(f"Shot {index + 1}: {category}")
+        lines.extend(shot["lines"])
+        if attempt:
+            lines.append(f"  Tracker attempt {attempt['attempt']}: {outcome}")
+        else:
+            lines.append("  No matching tracker attempt")
+        lines.extend([f"  RESULT: {category}", ""])
 
-#combining form and outcome for each shot into one of the four categories from the proposal
-all_lines = []
-for s in range(len(shots)):
-    form = shots[s]["form"]
-    outcome = outcomes[s]
+    matched_numbers = {attempt["attempt"] for attempt in matches.values()}
+    for attempt in attempts:
+        if attempt["attempt"] not in matched_numbers:
+            line = f"Tracker attempt {attempt['attempt']}: {attempt['outcome']} (no matching pose release)"
+            print(line)
+            lines.append(line)
 
-    if form == "good" and outcome == "make":
-        category = "Good make"
-    elif form == "good" and outcome == "miss":
-        category = "Good miss"
-    elif form == "bad" and outcome == "make":
-        category = "Bad make"
-    else:
-        category = "Bad miss"
+    makes = sum(attempt["outcome"] == "make" for attempt in attempts)
+    total = len(attempts)
+    percentage = f"{makes / total:.1%}" if total else "--"
+    lines.append(f"Makes / attempts: {makes}/{total} ({percentage})")
+    return lines
 
-    print("shot " + str(s + 1) + ": " + category)
 
-    #putting this shot's form lines, outcome, and category together for the results window
-    all_lines = all_lines + shots[s]["lines"]
-    all_lines.append("  " + outcome_lines[s])
-    all_lines.append("  RESULT: " + category)
-    all_lines.append("")
+def main():
+    args = parse_tracking_args(__doc__)
+    from src.form_analysis.pose_test import analyze_form
 
-#making a blank black image tall enough for all the lines and writing each line on it
-#source: https://docs.opencv.org/4.x/dc/da5/tutorial_py_drawing_functions.html
-line_space = 30
-results_img = np.zeros((line_space * (len(all_lines) + 1), 1000, 3), np.uint8)
+    pose_result = analyze_form(
+        str(args.video), SHOOTING_LANDMARKS[args.handedness], display=not args.no_display
+    )
+    if pose_result is None:
+        print("Stopped during the pose preview.")
+        return
+    shots, fps = pose_result
+    attempts = run_tracking(args)
+    lines = result_lines(shots, attempts, fps)
+    if args.no_display:
+        return
 
-for i in range(len(all_lines)):
-    y = line_space * (i + 1)
-    cv2.putText(results_img, all_lines[i], (20, y),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    import cv2
+    import numpy as np
 
-#showing the results window until a key is pressed
-#source: https://docs.opencv.org/4.x/d7/dfc/group__highgui.html
-cv2.namedWindow("Results")
-cv2.moveWindow("Results", 50, 50)
-cv2.imshow("Results", results_img)
-cv2.waitKey(0)
-cv2.destroyAllWindows()
+    line_space = 30
+    results_img = np.zeros((line_space * (len(lines) + 1), 1000, 3), np.uint8)
+    for index, line in enumerate(lines, start=1):
+        cv2.putText(results_img, line, (20, line_space * index),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+
+    cv2.namedWindow("Results")
+    cv2.moveWindow("Results", 50, 50)
+    cv2.imshow("Results", results_img)
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

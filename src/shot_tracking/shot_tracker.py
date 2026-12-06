@@ -107,8 +107,8 @@ def make_zones(rim, width, height, margin, depth):
     return proximity, underneath
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_tracking_args(description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--video", help="Video path; prompts for a name in data/raw if omitted")
     parser.add_argument("--weights", default="weights.pt")
     parser.add_argument("--handedness", choices=["right", "left"],
@@ -155,23 +155,28 @@ def main():
             break
     if args.missing_frames < 1 or args.rim_margin < 0 or args.safe_depth <= 0:
         parser.error("Missing frames and safe depth must be positive; margin must be nonnegative")
+    args.video = PROJECT_ROOT / args.video
+    args.weights = PROJECT_ROOT / args.weights
+    if not args.video.is_file() or not args.weights.is_file():
+        parser.error("Video or weights file does not exist")
+    return args
 
+
+def run_tracking(args):
+    """Run the standalone tracker and return outcomes with inclusive video frame bounds."""
     # Lazy imports let the state logic be tested without loading the detector.
     import cv2
     import numpy as np
     from ultralytics import YOLO
 
-    video_path = PROJECT_ROOT / args.video
-    weights_path = PROJECT_ROOT / args.weights
-    if not video_path.is_file() or not weights_path.is_file():
-        parser.error("Video or weights file does not exist")
-    model = YOLO(str(weights_path))
+    model = YOLO(str(args.weights))
     print(f"Model classes: {model.names}")
     if args.ball_class not in model.names or args.rim_class not in model.names:
-        parser.error("Ball/rim class IDs are not present in the model")
+        raise ValueError("Ball/rim class IDs are not present in the model")
     tracker = ShotTracker(args.handedness, args.missing_frames, args.require_net_motion)
     previous_net = None
-    results = model.predict(source=str(video_path), stream=True,
+    attempts_with_frames = []
+    results = model.predict(source=str(args.video), stream=True,
                             conf=args.confidence, verbose=False)
     try:
         for frame_number, result in enumerate(results):
@@ -214,9 +219,13 @@ def main():
                         difference = cv2.absdiff(gray, previous_net)
                         motion_fraction = float(np.mean(difference > 25))
                     previous_net = gray
+                was_active = tracker.active
                 record = tracker.update(ball, frame_number,
                                         motion_fraction > args.motion_threshold)
+                if tracker.active and not was_active:
+                    start_frame = frame_number
             if record:
+                attempts_with_frames.append(dict(record, start_frame=start_frame, end_frame=frame_number))
                 print(f"Attempt {record['attempt']}: {record['outcome'].upper()}")
 
             if not args.no_display:
@@ -270,10 +279,12 @@ def main():
                     break
     finally:
         results.close()
-        cv2.destroyAllWindows()
+        if not args.no_display:
+            cv2.destroyAllWindows()
 
     if tracker.active:
         record = tracker.finish(incomplete=True)
+        attempts_with_frames.append(dict(record, start_frame=start_frame, end_frame=frame_number))
         print(f"Attempt {record['attempt']}: {record['outcome'].upper()} (clip ended/stopped)")
     if tracker.shooter_boundary is None:
         print("No initialization: ball and rim must be detected together at least once.")
@@ -282,6 +293,11 @@ def main():
     attempts = len(tracker.outcomes)
     percentage = f"{100 * makes / attempts:.1f}%" if attempts else "--"
     print(f"Makes / attempts: {makes}/{attempts} ({percentage})")
+    return attempts_with_frames
+
+
+def main():
+    run_tracking(parse_tracking_args())
 
 
 if __name__ == "__main__":

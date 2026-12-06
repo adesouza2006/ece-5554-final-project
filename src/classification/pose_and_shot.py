@@ -7,7 +7,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.shot_tracking.shot_tracker import parse_tracking_args, run_tracking
+from src.shot_tracking.shot_tracker import ShotTrackingSession, parse_tracking_args
 
 
 SHOOTING_LANDMARKS = {
@@ -72,32 +72,68 @@ def main():
     args = parse_tracking_args(__doc__)
     from src.form_analysis.pose_test import analyze_form
 
+    tracking = ShotTrackingSession(args)
     pose_result = analyze_form(
-        str(args.video), SHOOTING_LANDMARKS[args.handedness], display=not args.no_display
+        str(args.video), SHOOTING_LANDMARKS[args.handedness],
+        display=not args.no_display, step=args.step, track_frame=tracking.predict_frame,
     )
     if pose_result is None:
-        print("Stopped during the pose preview.")
+        print("Stopped during the shot tracker preview.")
         return
     shots, fps = pose_result
-    attempts = run_tracking(args)
+    attempts = tracking.finish()
     lines = result_lines(shots, attempts, fps)
-    if args.no_display:
-        return
+    if not args.no_display:
+        show_results(lines)
 
+
+def show_results(lines):
     import cv2
     import numpy as np
 
-    line_space = 30
-    results_img = np.zeros((line_space * (len(lines) + 1), 1000, 3), np.uint8)
-    for index, line in enumerate(lines, start=1):
-        cv2.putText(results_img, line, (20, line_space * index),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    window = "Results (Q to close)"
+    visible_rows = min(16, max(1, len(lines)))
+    last_top_row = max(0, len(lines) - visible_rows)
+    top_row = 0
+    drawn_row = None
 
-    cv2.namedWindow("Results")
-    cv2.moveWindow("Results", 50, 50)
-    cv2.imshow("Results", results_img)
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+    def set_top_row(value):
+        nonlocal top_row
+        top_row = value
+
+    def scroll_wheel(event, x, y, flags, userdata):
+        if event == cv2.EVENT_MOUSEWHEEL:
+            # OpenCV packs the signed wheel delta into the upper 16 bits.
+            delta = ((flags >> 16) + 32768) % 65536 - 32768
+            if delta:
+                target = top_row - 3 if delta > 0 else top_row + 3
+                cv2.setTrackbarPos("Scroll", window, max(0, min(last_top_row, target)))
+
+    cv2.namedWindow(window)
+    try:
+        cv2.moveWindow(window, 50, 50)
+        if last_top_row:
+            cv2.createTrackbar("Scroll", window, 0, last_top_row, set_top_row)
+            cv2.setMouseCallback(window, scroll_wheel)
+
+        line_space = 28
+        while True:
+            if drawn_row != top_row:
+                drawn_row = top_row
+                frame = np.zeros((line_space * (visible_rows + 1), 1000, 3), np.uint8)
+                for index, line in enumerate(lines[top_row:top_row + visible_rows], start=1):
+                    cv2.putText(frame, line, (20, line_space * index),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+                cv2.imshow(window, frame)
+            if cv2.waitKey(30) & 0xFF in (ord("q"), ord("Q"), 27):
+                break
+            try:
+                if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
+                break  # On Windows, closing the window can invalidate its handle.
+    finally:
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

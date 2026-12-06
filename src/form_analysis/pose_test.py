@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -234,7 +235,22 @@ def check_shot(wrist_ind, shot_num, knee_bend_ang, elbow_bend_ang, foot_index_y,
     return form, form_lines
 
 
-def analyze_form(video_path, shooting_side, *, display=True):
+def draw_pose_landmarks(frame, result):
+    pose_landmarks_list = result.pose_landmarks
+
+    pose_landmark_style = drawing_styles.get_default_pose_landmarks_style()
+    pose_connection_style = drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2)
+
+    for pose_landmarks in pose_landmarks_list:
+        drawing_utils.draw_landmarks(
+            image=frame,
+            landmark_list=pose_landmarks,
+            connections=vision.PoseLandmarksConnections.POSE_LANDMARKS,
+            landmark_drawing_spec=pose_landmark_style,
+            connection_drawing_spec=pose_connection_style)
+
+
+def analyze_form(video_path, shooting_side, *, display=True, step=False, track_frame=None):
     """Return (shots, fps), or None if the user quits the pose preview."""
     #reads in video file and uses the model to display points for "body locations"
     # Open the video file
@@ -284,23 +300,6 @@ def analyze_form(video_path, shooting_side, *, display=True):
 
     #function that annotates the points on the frame/video
     #source (from mediapipe doc.): https://colab.research.google.com/github/googlesamples/mediapipe/blob/main/examples/pose_landmarker/python/%5BMediaPipe_Python_Tasks%5D_Pose_Landmarker.ipynb#scrollTo=s3E6NFV-00Qt
-    def draw_landmarks_on_video(rgb_frame, result):
-        pose_landmarks_list = result.pose_landmarks
-        annotated_frame = np.copy(rgb_frame[:, :, :3])
-
-        pose_landmark_style = drawing_styles.get_default_pose_landmarks_style()
-        pose_connection_style = drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2)
-
-        for pose_landmarks in pose_landmarks_list:
-            drawing_utils.draw_landmarks(
-                image=annotated_frame,
-                landmark_list=pose_landmarks,
-                connections=vision.PoseLandmarksConnections.POSE_LANDMARKS,
-                landmark_drawing_spec=pose_landmark_style,
-                connection_drawing_spec=pose_connection_style)
-
-        return annotated_frame
-
     #changing output window size b/c it's too big for my screen
     #getting width and height from input video
     width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
@@ -314,225 +313,208 @@ def analyze_form(video_path, shooting_side, *, display=True):
 
     #decoding frames (acceptable input form for pose landmarker)
 
-    #making the video window and putting it in the same spot on the screen as the shot video
-    #source: https://docs.opencv.org/4.x/d7/dfc/group__highgui.html
-    window_name = "Annotated video (Q to quit)"
-    quit_requested = False
-    if display:
-        cv2.namedWindow(window_name)
-        cv2.moveWindow(window_name, 50, 50)
+    window_name = ("Shot tracker (Q to quit)" if track_frame is not None
+                   else "Annotated video (Q to quit)")
 
-    with PoseLandmarker.create_from_options(options) as landmarker:
-        while True:
+    with ExitStack() as resources:
+        resources.callback(cap.release)
+        if display:
+            from src.video_preview import PreviewRecording
 
-            #ret var. is a boolean that tells if the frame was read properly
-            #it returns false if it was not.
-            #frame var. is the actual image that was read in from the video
-            #it is returned as an array that holds pixel values that rep. the frame
-            ret, frame = cap.read()
-            if not ret:
-                print("End of video or error reading frame.")
-                break
+            preview = resources.enter_context(PreviewRecording(fps))
 
-            #in OpenCV, images are read in BGR not RGB
-            #converting to RGB
-            #source: https://opencv.org/color-spaces-in-opencv/#h-rgb-red-green-blue-color-space
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        with PoseLandmarker.create_from_options(options) as landmarker:
+            while True:
 
-            #creating a mediapipe object to pass into the model (detect func.)
-            #have to wrap numpy array with "mp.Image()"" func.
-            #source(s): https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker#livestream_4
-            #https://developers.google.com/edge/mediapipe/solutions/prepare_data#vision
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+                #ret var. is a boolean that tells if the frame was read properly
+                #it returns false if it was not.
+                #frame var. is the actual image that was read in from the video
+                #it is returned as an array that holds pixel values that rep. the frame
+                ret, frame = cap.read()
+                if not ret:
+                    print("End of video or error reading frame.")
+                    break
 
-            #timestamp tells model how long it has been between frames so the model can logically
-            #determine where the points could be for each "body location"
-            # Synchronous: processes every frame in order with monotonic timestamps (no frame drops)
-            #current pos. of video in ms
-            #source: https://docs.opencv.org/3.3.1/d4/d15/group__videoio__flags__base.html#ggaeb8dd9c89c10a5c63c139bf7c4f5704da7c2fa550ba270713fca1405397b90ae0
-            timestamp_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+                #in OpenCV, images are read in BGR not RGB
+                #converting to RGB
+                #source: https://opencv.org/color-spaces-in-opencv/#h-rgb-red-green-blue-color-space
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            #converting to int because "detect_for_video" func. "timestamp_ms" is of type 'int'
-            # detect_for_video(
-            #     image: mp.Image,
-            #     timestamp_ms: int,
-            #     image_processing_options: Optional[mp.tasks.vision.ImageProcessingOptions] = None
-            # ) -> mp.tasks.vision.PoseLandmarkerResult
-            #source: https://developers.google.com/edge/api/mediapipe/python/mp/tasks/vision/PoseLandmarker#detect_for_video
-            timestamp_ms = int(timestamp_ms)
+                #creating a mediapipe object to pass into the model (detect func.)
+                #have to wrap numpy array with "mp.Image()"" func.
+                #source(s): https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker#livestream_4
+                #https://developers.google.com/edge/mediapipe/solutions/prepare_data#vision
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
-            #runs the 'pose landmarker' on the frame
-            #source: https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker#video_4
-            result = landmarker.detect_for_video(mp_image, timestamp_ms)
+                #timestamp tells model how long it has been between frames so the model can logically
+                #determine where the points could be for each "body location"
+                # Synchronous: processes every frame in order with monotonic timestamps (no frame drops)
+                #current pos. of video in ms
+                #source: https://docs.opencv.org/3.3.1/d4/d15/group__videoio__flags__base.html#ggaeb8dd9c89c10a5c63c139bf7c4f5704da7c2fa550ba270713fca1405397b90ae0
+                timestamp_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
 
-            #calculating angle values for knee bend and elbow bend at each frame (up until jump)
-            #appending to a list to be compared to later
-            if len(result.pose_landmarks) > 0:            
-                #calculating knee bend
-                #for the knee bend, at each frame, we have to look at the lines from hip to knee and knee to ankle
-                #these lines would have to be vectors in order to determine the theta in b/w them. there is no way
-                #to tell the theta b/w both by lengths alone b/c the distance b/w both lengths determines
-                #if it's acute or obtuse.
-                #create an array that holds three values
-                knee_points = np.zeros((3, 2))
+                #converting to int because "detect_for_video" func. "timestamp_ms" is of type 'int'
+                # detect_for_video(
+                #     image: mp.Image,
+                #     timestamp_ms: int,
+                #     image_processing_options: Optional[mp.tasks.vision.ImageProcessingOptions] = None
+                # ) -> mp.tasks.vision.PoseLandmarkerResult
+                #source: https://developers.google.com/edge/api/mediapipe/python/mp/tasks/vision/PoseLandmarker#detect_for_video
+                timestamp_ms = int(timestamp_ms)
 
-                #x,y of hip; x,y of knee, x,y of ankle
-                hip = result.pose_landmarks[0][shooting_side["hip"]]
-                knee = result.pose_landmarks[0][shooting_side["knee"]]
-                ankle = result.pose_landmarks[0][shooting_side["ankle"]]
+                #runs the 'pose landmarker' on the frame
+                #source: https://developers.google.com/edge/mediapipe/solutions/vision/pose_landmarker#video_4
+                result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-                #for each frame get x and y values of each, convert each to pixel, then put in respective index
-                knee_points[0] = [hip.x * width, hip.y * height]
-                knee_points[1] = [knee.x * width, knee.y * height]
-                knee_points[2] = [ankle.x * width, ankle.y * height]
+                #calculating angle values for knee bend and elbow bend at each frame (up until jump)
+                #appending to a list to be compared to later
+                if len(result.pose_landmarks) > 0:
+                    #calculating knee bend
+                    #for the knee bend, at each frame, we have to look at the lines from hip to knee and knee to ankle
+                    #these lines would have to be vectors in order to determine the theta in b/w them. there is no way
+                    #to tell the theta b/w both by lengths alone b/c the distance b/w both lengths determines
+                    #if it's acute or obtuse.
+                    #create an array that holds three values
+                    knee_points = np.zeros((3, 2))
 
-                #making the vectors knee_to_hip and knee_to_ankle
-                knee_to_hip = knee_points[0] - knee_points[1]
-                knee_to_ankle = knee_points[2] - knee_points[1]
+                    #x,y of hip; x,y of knee, x,y of ankle
+                    hip = result.pose_landmarks[0][shooting_side["hip"]]
+                    knee = result.pose_landmarks[0][shooting_side["knee"]]
+                    ankle = result.pose_landmarks[0][shooting_side["ankle"]]
 
-                #then using vector math, calculating angle (using dot product) and appending 
-                #that value in knee_bend_ang
-                #source: https://tutorial.math.lamar.edu/classes/calcii/dotproduct.aspx
-                a_dot_b = np.dot(knee_to_hip, knee_to_ankle)
-                a_mag = np.linalg.norm(knee_to_hip)
-                b_mag = np.linalg.norm(knee_to_ankle)
-                denom = a_mag * b_mag
-                cos_theta = a_dot_b / denom
+                    #for each frame get x and y values of each, convert each to pixel, then put in respective index
+                    knee_points[0] = [hip.x * width, hip.y * height]
+                    knee_points[1] = [knee.x * width, knee.y * height]
+                    knee_points[2] = [ankle.x * width, ankle.y * height]
 
-                #to avoid issues w/ rounding
-                cos_theta = np.clip(cos_theta, -1, 1)
+                    #making the vectors knee_to_hip and knee_to_ankle
+                    knee_to_hip = knee_points[0] - knee_points[1]
+                    knee_to_ankle = knee_points[2] - knee_points[1]
 
-                #finding inverse cosine, converting to deg., and appending to respective list
-                knee_theta = np.degrees(np.arccos(cos_theta))
-                knee_bend_ang.append(knee_theta)
+                    #then using vector math, calculating angle (using dot product) and appending
+                    #that value in knee_bend_ang
+                    #source: https://tutorial.math.lamar.edu/classes/calcii/dotproduct.aspx
+                    a_dot_b = np.dot(knee_to_hip, knee_to_ankle)
+                    a_mag = np.linalg.norm(knee_to_hip)
+                    b_mag = np.linalg.norm(knee_to_ankle)
+                    denom = a_mag * b_mag
+                    cos_theta = a_dot_b / denom
 
-                #calculating elbow bend
-                #array with points
-                elbow_points = np.zeros((3, 2))
-                shoulder = result.pose_landmarks[0][shooting_side["shoulder"]]
-                elbow = result.pose_landmarks[0][shooting_side["elbow"]]
-                wrist = result.pose_landmarks[0][shooting_side["wrist"]]
+                    #to avoid issues w/ rounding
+                    cos_theta = np.clip(cos_theta, -1, 1)
 
-                #converting points to pixels and putting in indices
-                elbow_points[0] = [shoulder.x * width, shoulder.y * height]
-                elbow_points[1] = [elbow.x * width, elbow.y * height]
-                elbow_points[2] = [wrist.x * width, wrist.y * height]
+                    #finding inverse cosine, converting to deg., and appending to respective list
+                    knee_theta = np.degrees(np.arccos(cos_theta))
+                    knee_bend_ang.append(knee_theta)
 
-                #making vectors
-                elbow_to_shoulder = elbow_points[0] - elbow_points[1]
-                elbow_to_wrist = elbow_points[2] - elbow_points[1]
+                    #calculating elbow bend
+                    #array with points
+                    elbow_points = np.zeros((3, 2))
+                    shoulder = result.pose_landmarks[0][shooting_side["shoulder"]]
+                    elbow = result.pose_landmarks[0][shooting_side["elbow"]]
+                    wrist = result.pose_landmarks[0][shooting_side["wrist"]]
 
-                #doing vector math to determine theta
-                elbow_dot = np.dot(elbow_to_shoulder, elbow_to_wrist)
-                elbow_mag_a = np.linalg.norm(elbow_to_shoulder)
-                elbow_mag_b = np.linalg.norm(elbow_to_wrist)
-                elbow_denom = elbow_mag_a * elbow_mag_b
-                elbow_cos = elbow_dot / elbow_denom
-                elbow_cos = np.clip(elbow_cos, -1, 1)
-                elbow_theta = np.degrees(np.arccos(elbow_cos))
+                    #converting points to pixels and putting in indices
+                    elbow_points[0] = [shoulder.x * width, shoulder.y * height]
+                    elbow_points[1] = [elbow.x * width, elbow.y * height]
+                    elbow_points[2] = [wrist.x * width, wrist.y * height]
 
-                #appending to respective list
-                elbow_bend_ang.append(elbow_theta)
+                    #making vectors
+                    elbow_to_shoulder = elbow_points[0] - elbow_points[1]
+                    elbow_to_wrist = elbow_points[2] - elbow_points[1]
 
-                #calculating torso angle
-                #angle b/w the torso (hip to shoulder) and straight up
-                torso_points = np.zeros((2, 2))
+                    #doing vector math to determine theta
+                    elbow_dot = np.dot(elbow_to_shoulder, elbow_to_wrist)
+                    elbow_mag_a = np.linalg.norm(elbow_to_shoulder)
+                    elbow_mag_b = np.linalg.norm(elbow_to_wrist)
+                    elbow_denom = elbow_mag_a * elbow_mag_b
+                    elbow_cos = elbow_dot / elbow_denom
+                    elbow_cos = np.clip(elbow_cos, -1, 1)
+                    elbow_theta = np.degrees(np.arccos(elbow_cos))
 
-                #converting points to pixels and putting in indices
-                torso_points[0] = [hip.x * width, hip.y * height]
-                torso_points[1] = [shoulder.x * width, shoulder.y * height]
+                    #appending to respective list
+                    elbow_bend_ang.append(elbow_theta)
 
-                #making vectors
-                hip_to_shoulder = torso_points[1] - torso_points[0]
-                straight_up = np.array([0, -1])
+                    #calculating torso angle
+                    #angle b/w the torso (hip to shoulder) and straight up
+                    torso_points = np.zeros((2, 2))
 
-                #doing vector math to determine theta
-                torso_dot = np.dot(hip_to_shoulder, straight_up)
-                torso_mag_a = np.linalg.norm(hip_to_shoulder)
-                torso_mag_b = np.linalg.norm(straight_up)
-                torso_denom = torso_mag_a * torso_mag_b
-                torso_cos = torso_dot / torso_denom
-                torso_cos = np.clip(torso_cos, -1, 1)
-                torso_theta = np.degrees(np.arccos(torso_cos))
+                    #converting points to pixels and putting in indices
+                    torso_points[0] = [hip.x * width, hip.y * height]
+                    torso_points[1] = [shoulder.x * width, shoulder.y * height]
 
-                #appending to respective list
-                torso_ang.append(torso_theta)            
-                
-                #also appending the index toe y-value to determine when the player jumps in the air
-                #this tells us at which index the knee bend and elbow bend we want to analyze is at
-                foot_index_y.append(result.pose_landmarks[0][shooting_side["foot_index"]].y)
+                    #making vectors
+                    hip_to_shoulder = torso_points[1] - torso_points[0]
+                    straight_up = np.array([0, -1])
 
-                #appending wrist/nose y-vals. to find when player's in release form
-                #also checking release height
-                #noting down shoulder points to see if wrist stays above shoulder
-                wrist_y.append(wrist.y)
-                nose_y.append(result.pose_landmarks[0][0].y)
-                shoulder_y.append(shoulder.y)
-                #saving torso length (hip to shoulder, in pixels) to scale the jump height
-                #and wrist height so body size and distance from the camera don't matter
-                torso_len.append(torso_mag_a)
+                    #doing vector math to determine theta
+                    torso_dot = np.dot(hip_to_shoulder, straight_up)
+                    torso_mag_a = np.linalg.norm(hip_to_shoulder)
+                    torso_mag_b = np.linalg.norm(straight_up)
+                    torso_denom = torso_mag_a * torso_mag_b
+                    torso_cos = torso_dot / torso_denom
+                    torso_cos = np.clip(torso_cos, -1, 1)
+                    torso_theta = np.degrees(np.arccos(torso_cos))
 
-            #if no person was found in this frame, appending None to every list so the index
-            #still means the same frame here and in the shot part (yolo appends something every frame)
-            else:
-                knee_bend_ang.append(None)
-                elbow_bend_ang.append(None)
-                torso_ang.append(None)
-                foot_index_y.append(None)
-                wrist_y.append(None)
-                nose_y.append(None)
-                shoulder_y.append(None)
-                torso_len.append(None)
+                    #appending to respective list
+                    torso_ang.append(torso_theta)
 
-            if not display:
-                continue
+                    #also appending the index toe y-value to determine when the player jumps in the air
+                    #this tells us at which index the knee bend and elbow bend we want to analyze is at
+                    foot_index_y.append(result.pose_landmarks[0][shooting_side["foot_index"]].y)
 
-            #annotating frame
-            annotated_frame = draw_landmarks_on_video(rgb_frame, result)
+                    #appending wrist/nose y-vals. to find when player's in release form
+                    #also checking release height
+                    #noting down shoulder points to see if wrist stays above shoulder
+                    wrist_y.append(wrist.y)
+                    nose_y.append(result.pose_landmarks[0][0].y)
+                    shoulder_y.append(shoulder.y)
+                    #saving torso length (hip to shoulder, in pixels) to scale the jump height
+                    #and wrist height so body size and distance from the camera don't matter
+                    torso_len.append(torso_mag_a)
 
-            #rescaling it to be half the og. size
-            resize_width = int(width) // 2
-            resize_height = int(height) // 2
-            annotated_frame = cv2.resize(annotated_frame, (resize_width, resize_height))
+                #if no person was found in this frame, appending None to every list so the index
+                #still means the same frame here and in the shot part (yolo appends something every frame)
+                else:
+                    knee_bend_ang.append(None)
+                    elbow_bend_ang.append(None)
+                    torso_ang.append(None)
+                    foot_index_y.append(None)
+                    wrist_y.append(None)
+                    nose_y.append(None)
+                    shoulder_y.append(None)
+                    torso_len.append(None)
 
-            #since mediapipe obj. uses RGB, we have to convert back to BGR for OpenCV
-            #to output video with correct colors
-            annotated_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_RGB2BGR)
+                tracked_frame = track_frame(frame, result) if track_frame is not None else None
+                if not display:
+                    continue
 
-            #writing the live angle values on the bottom right of the video
-            #only if a person was found in this frame (otherwise the angles weren't calculated)
-            #source: https://docs.opencv.org/4.x/dc/da5/tutorial_py_drawing_functions.html
-            if len(result.pose_landmarks) > 0:
-                text_x = resize_width - 330
-                cv2.putText(annotated_frame, "knee: " + str(int(knee_theta)) + " deg", (text_x, resize_height - 100),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
-                cv2.putText(annotated_frame, "elbow: " + str(int(elbow_theta)) + " deg", (text_x, resize_height - 60),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
-                cv2.putText(annotated_frame, "torso: " + str(int(torso_theta)) + " deg", (text_x, resize_height - 20),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
-            
-            #showing frames with annotations (pose landmarks)
-            #source: https://opencv.org/read-display-and-write-an-image-using-opencv/
-            cv2.imshow(window_name, annotated_frame)
-            # Briefly process window events and check for a quit key.
-            if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
-                quit_requested = True
-                break
+                if tracked_frame is not None:
+                    annotated_frame = tracked_frame
+                else:
+                    annotated_frame = frame.copy()
+                    draw_pose_landmarks(annotated_frame, result)
 
+                #rescaling it to be half the og. size
+                resize_width = int(width) // 2
+                resize_height = int(height) // 2
+                annotated_frame = cv2.resize(annotated_frame, (resize_width, resize_height))
 
-            # #testing
-            # #returns the timestamp and the number of people found at the timestamp in the frame
-            # print(timestamp_ms, len(result.pose_landmarks))
-            
+                #writing the live angle values on the bottom right of the video
+                #only if a person was found in this frame (otherwise the angles weren't calculated)
+                #source: https://docs.opencv.org/4.x/dc/da5/tutorial_py_drawing_functions.html
+                if len(result.pose_landmarks) > 0:
+                    text_x = resize_width - 330
+                    cv2.putText(annotated_frame, "knee: " + str(int(knee_theta)) + " deg", (text_x, resize_height - 100),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
+                    cv2.putText(annotated_frame, "elbow: " + str(int(elbow_theta)) + " deg", (text_x, resize_height - 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
+                    cv2.putText(annotated_frame, "torso: " + str(int(torso_theta)) + " deg", (text_x, resize_height - 20),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2, cv2.LINE_4)
+                preview.add_frame(annotated_frame)
 
-    if display:
-        cv2.destroyAllWindows()
-    # Release the video capture object
-    cap.release()
-
-    if quit_requested:
-        return None
-
+        if display and preview.play(window_name, step=step):
+            return None
 
     #making sure a person was found in enough frames to analyze
     found = 0

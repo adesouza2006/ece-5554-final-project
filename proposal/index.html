@@ -1,0 +1,676 @@
+<!--
+  source for tags: https://www.w3schools.com/TAGS/default.ASP
+-->
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basketball Shot Tracker | Final Report</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <header>
+    <h1>Basketball Shot Tracker</h1>
+    <p><strong>Arthur De Souza and Shravya Sivanathan</strong></p>
+    <p>Fall 2026 ECE 4554 Computer Vision: Final Report</p>
+    <p>Virginia Tech</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>Abstract</h2>
+      <p>Just because a shot goes in doesn't mean the shooter had good form, and just because it misses doesn't mean
+        they had bad form. So we made a system that takes in a jump-shot video and checks the form and the make/miss
+        separately. For the form, we used MediaPipe to find the shooter's body points and checked them with a rubric we
+        made from a University of Kansas study and coaching tips. For the make/miss, we trained a YOLO model to find the
+        ball and the rim. On clips with a still camera and a side view, the system found the setup and release frames
+        that matched the video, and [main result from the team clips, for example "X of Y shots were put in the right
+        category"].</p>
+    </section>
+
+    <figure>
+      <div class="placeholder">Image placeholder</div>
+      <figcaption>Figure 1. Teaser: one shot from side_shooter1_01 with the pose skeleton, the ball and rim boxes, and
+        the live angles drawn on it, next to the results window showing the shot's final category.</figcaption>
+    </figure>
+
+    <section>
+      <h2>Introduction</h2>
+      <p>When a shooter shoots the basketball, a make or miss does not define if the shooter had good form or poor form.
+        This project builds a basketball shot tracker that looks at a shooter's technique separately from whether the
+        ball goes in the hoop or not.</p>
+      <p>The system takes in a video, finds the shooter's body pose, checks their shooting form, and finds out if each
+        shot was made or missed. It then puts each shot into one of these four categories:</p>
+      <table>
+        <caption>Shot categories</caption>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Form assessment</th>
+            <th>Shot outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Good make</td>
+            <td>Good form</td>
+            <td>Made shot</td>
+          </tr>
+          <tr>
+            <td>Bad make</td>
+            <td>Poor form</td>
+            <td>Made shot</td>
+          </tr>
+          <tr>
+            <td>Good miss</td>
+            <td>Good form</td>
+            <td>Missed shot</td>
+          </tr>
+          <tr>
+            <td>Bad miss</td>
+            <td>Poor form</td>
+            <td>Missed shot</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>"Good form" and "poor form" come from a rubric we made before labeling any shots. The rubric is based on a
+        study from the University of Kansas that looked at what makes good three-point shooters different from bad ones
+        <a href="#ref-5">[5]</a>, plus coaching tips from adidas <a href="#ref-6">[6]</a> and the NRBA
+        <a href="#ref-7">[7]</a>. Since everyone shoots a little differently, only the things the study found to matter
+        are required, and the coaching tips are allowed to have a couple of misses.</p>
+      <p>A system like this could be used by a player practicing by themselves without a coach watching, by a coach who
+        wants to go through a lot of shots quickly, or by anyone who wants to see if their form is getting better over
+        time. It also helps with something that happens a lot in practice, where players only care if the ball went in
+        and not how they shot it.</p>
+      <p>There are already some tools that track basketball shots. HomeCourt is a phone app that uses the phone's camera
+        to track shots and gives numbers like release time, release angle, leg angle, and vertical jump
+        <a href="#ref-10">[10]</a>. The Noah Shooting System uses a sensor above the hoop to track the ball and measure the
+        shot's arc, depth, and left-right position, and if it went in <a href="#ref-11">[11]</a>. Our project is different
+        because it grades the shooter's body form with a pass/fail rubric based on what a study found, it keeps the form
+        separate from the make or miss so a "bad make" or a "good miss" gets called out, and it only needs a regular phone
+        video.</p>
+    </section>
+
+    <figure>
+      <div class="pipeline">
+        <div class="step">Jump-shot video</div>
+        <div class="step">
+          Body pose -> Shot finding -> Form rubric<br>
+          Ball and rim detection -> Make/miss
+        </div>
+        <div class="step">Category for each shot</div>
+      </div>
+      <figcaption>Figure 2. Processing pipeline. Shooting form and shot outcome are checked separately and then
+        combined for each shot in the video.</figcaption>
+    </figure>
+
+    <section>
+      <h2>Approach</h2>
+
+      <h3>Body Pose</h3>
+      <p>To find the body pose, we used MediaPipe Pose Landmarker <a href="#ref-1">[1]</a> with the heavy model, since
+        the videos are already recorded and don't have to be processed live. We ran it in video mode, which goes through
+        every frame in order and keeps track of the person from one frame to the next. Each frame gets a timestamp from
+        OpenCV <a href="#ref-4">[4]</a> so the model knows how much time passed between frames. For each frame, the model
+        gives back 33 body points (landmarks), each with an x and y value (as a fraction of the frame's width and
+        height) and a visibility score.</p>
+      <p>The user types in if the player shoots with their right or left arm. We first tried to figure this out on its
+        own by checking which wrist goes higher and which wrist has a higher visibility score, but on our test clip both
+        wrists were almost the same (0.0936 vs. 0.0955 for height and 0.327 vs. 0.319 for visibility), so neither way
+        worked.</p>
+
+      <h3>Features</h3>
+      <p>First, the x and y values are changed to pixels, since the frame isn't square and moving 1 in x isn't the same
+        distance as moving 1 in y. Then these values are found for every frame:</p>
+      <ul>
+        <li><strong>Knee bend:</strong> the angle at the knee between the vectors from the knee to the hip and from the knee
+          to the ankle.</li>
+        <li><strong>Elbow bend:</strong> the angle at the elbow between the vectors from the elbow to the shoulder and from
+          the elbow to the wrist.</li>
+        <li><strong>Torso lean:</strong> the angle between the vector from the hip to the shoulder and a vector going straight
+          up (0 degrees means standing straight up).</li>
+        <li><strong>Heights:</strong> the y values of the shooting wrist, shoulder, nose, and index toe.</li>
+        <li><strong>Torso length:</strong> the distance from the hip to the shoulder in pixels.</li>
+      </ul>
+      <p>The angles are found with the dot product formula, cos(theta) = (a &middot; b) / (|a| |b|)
+        <a href="#ref-8">[8]</a>. We had to use vectors and not just lengths, because the thigh and shin are the same length
+        whether the knee is bent or straight, so the lengths alone can't tell if the angle is acute or obtuse. The jump
+        height and wrist height are divided by the torso length, so it doesn't matter how tall the shooter is or how far
+        they are from the camera.</p>
+
+      <h3>Finding the Shots</h3>
+      <p>Since a jump shot is a motion and not just one pose, the system finds two frames for each shot:</p>
+      <ul>
+        <li><strong>Release frame:</strong> every group of frames in a row where the shooting wrist is above the nose
+          counts as one shot, and the frame where the wrist is the highest is the release. If two releases are less than
+          2 seconds apart, they count as the same shot. This lets one video have more than one shot in it.</li>
+        <li><strong>Setup frame:</strong> the frame with the smallest knee angle (most bent) in the 2 seconds before the
+          release. Only looking at those 2 seconds makes sure a crouch from dribbling or landing from the last shot
+          doesn't get picked by mistake.</li>
+      </ul>
+      <p>The floor height is the index toe height averaged over the 2 frames before and after the setup frame, since the
+        feet are on the floor at the deepest crouch. The jump height is how far the toe went up from the floor at the
+        release frame, divided by the torso length. At first we used the average of the first 10 frames of the video as
+        the floor, but that didn't work when the player was dribbling or moving at the start of the clip.</p>
+
+      <h3>Form Rubric</h3>
+      <p>Each shot gets checked with the rubric below. The three core checks are the things the KU study found make good
+        shooters different from bad ones (elbow bend, upright torso, and jump height) <a href="#ref-5">[5]</a>, and all
+        three have to pass. The other checks come from the coaching tips <a href="#ref-6">[6]</a>
+        <a href="#ref-7">[7]</a>, and at least 2 out of the 4 have to pass. If both of those happen, the shot is good
+        form. If not, it's poor form.</p>
+      <table>
+        <caption>Form rubric (starting threshold values)</caption>
+        <thead>
+          <tr>
+            <th>Check</th>
+            <th>Core?</th>
+            <th>Measured at</th>
+            <th>Pass if</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Elbow bend</td>
+            <td>Yes</td>
+            <td>Setup frame</td>
+            <td>75 to 105 degrees</td>
+          </tr>
+          <tr>
+            <td>Upright torso</td>
+            <td>Yes</td>
+            <td>Setup and release frames</td>
+            <td>Under 20 degrees at both</td>
+          </tr>
+          <tr>
+            <td>Jump height</td>
+            <td>Yes</td>
+            <td>Release frame</td>
+            <td>At least 0.05 torso lengths</td>
+          </tr>
+          <tr>
+            <td>Knee bend</td>
+            <td>No</td>
+            <td>Setup frame</td>
+            <td>Under 150 degrees</td>
+          </tr>
+          <tr>
+            <td>Arm extension</td>
+            <td>No</td>
+            <td>Release frame</td>
+            <td>Elbow at 160 degrees or more</td>
+          </tr>
+          <tr>
+            <td>Release height</td>
+            <td>No</td>
+            <td>Release frame</td>
+            <td>Shooting wrist above the nose</td>
+          </tr>
+          <tr>
+            <td>Follow-through</td>
+            <td>No</td>
+            <td>Frames after release</td>
+            <td>Arm stays straight and wrist stays above the shoulder for at least 9 frames (0.3 s at 30 fps)</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>We also save how high the wrist is above the shoulder at the release (in torso lengths), but it isn't one of
+        the pass/fail checks.</p>
+
+      <h3>Shot Outcome</h3>
+      <p>Since the body form can't tell us if the shot went in, the make/miss is found with a YOLO object detector
+        <a href="#ref-3">[3]</a>. We didn't use the pretrained model. Instead we trained YOLO26s on frames we labeled
+        ourselves for 50 epochs with two classes: basketball and rim.</p>
+      <p>Since the camera isn't moving, the shot tracker uses the first frame where it finds both the ball and the rim
+        to set up three zones:</p>
+      <ul>
+        <li><strong>Shooter zone:</strong> the side of the frame where the shooter starts, based on where the ball is and
+          which hand they shoot with.</li>
+        <li><strong>Near-rim zone:</strong> the rim box with some extra room around it (0.35 rim widths).</li>
+        <li><strong>Under-rim zone:</strong> the area right under the rim, 1.5 rim widths deep.</li>
+      </ul>
+      <p>A shot attempt starts when the ball leaves the shooter zone and ends when the ball comes back to it. If the
+        ball goes missing near the rim (because it's going through the hoop and the net is covering it) and then shows up
+        again in the under-rim zone, it counts as a make. If not, it's a miss, and if the video ends in the middle of an
+        attempt, it's uncertain. There's also an option to check if the net moved, which is done by checking how many
+        pixels in the net area change by more than 25 gray levels from one frame to the next.</p>
+      <p>Each shot from the pose part is matched to a tracker attempt using frame numbers. A release is matched if it
+        happens anywhere from 0.5 seconds before the attempt starts to the end of the attempt. Then the form result and
+        the make/miss are put together into one of the four categories.</p>
+
+      <h3>Output</h3>
+      <p>At first, the pose model and YOLO were running on each frame while the video was playing, which made the video
+        really slowed down since both models had to run before the next frame could be shown. So now the whole video is
+        run through both models first (all the values are calculated and every frame is drawn on and saved), and then
+        it's played back at its normal speed with the pose skeleton, the ball and rim boxes, the three zones, and the live
+        angle values drawn on the same frame. After the video, a results window shows every shot's setup and release
+        values, how many checks passed, the make or miss, and the final category. You can scroll the window if there
+        are a lot of shots.</p>
+      <p>The terminal also prints all the values for each shot plus simple feedback tips for each check that failed
+        (for example, "straighten your arm all the way when you let go of the ball" if the arm extension check fails). The tips
+        come from the same coaching sources as the rubric <a href="#ref-6">[6]</a> <a href="#ref-7">[7]</a>.</p>
+      <p>We wrote all the code for finding the shots, the rubric, the shot tracker zones, matching shots to attempts, and
+        the display (including playing the video back at normal speed). The parts we borrowed are the MediaPipe model and
+        drawing functions, the YOLO model and training code from Ultralytics, and OpenCV and NumPy (see the table in
+        Experiments and Results).</p>
+      <figure>
+        <img src="images/fig3_terminal_output.png" alt="terminal output for one shot">
+        <figcaption>Figure 3. Terminal output for one shot, showing the setup and release values, the core and other
+          check counts, the form result, and the feedback tips.</figcaption>
+      </figure>
+    </section>
+
+    <section>
+      <h2>Experiments and Results</h2>
+
+      <h3>Test Setup and Metrics</h3>
+      <p>For each test clip, we first watched the video ourselves and wrote down how many shots there were, the frame
+        of the deepest crouch (setup) and the frame where the wrist is the highest (release) for each shot, if each shot
+        was a make or a miss, and if we thought the form was good or poor using the rubric. Then we ran the system on the
+        clip and compared what it got to what we wrote down. These are the metrics we used:</p>
+      <ul>
+        <li><strong>Shots found:</strong> how many shots the system found compared to how many were actually taken,
+          plus any extra (fake) shots.</li>
+        <li><strong>Frame error:</strong> how many frames off the system's setup and release frames are from ours.</li>
+        <li><strong>Make/miss accuracy:</strong> the percent of shots where the make or miss matches the video.</li>
+        <li><strong>Category accuracy:</strong> the percent of shots put in the right one of the four categories.</li>
+      </ul>
+      <p>For a baseline, if the system just guessed randomly it would be right 50% of the time on make/miss (2 choices)
+        and 25% of the time on the category (4 choices). Always guessing the most common answer in our clips would get
+        [X]% on make/miss.</p>
+
+      <h3>Datasets</h3>
+      <p>For testing, we used two kinds of clips: clips from the internet (a slow-motion coaching clip of a jump shot, a
+        made shot from a game, an airball, and an edited drill video) <a href="#ref-9">[9]</a>, and four clips we
+        recorded ourselves at a basketball court with a phone.</p>
+      <table>
+        <caption>Team-recorded test clips</caption>
+        <thead>
+          <tr>
+            <th>Clip</th>
+            <th>Length</th>
+            <th>View</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>side_shooter1_01</td>
+            <td>27 s</td>
+            <td>Side</td>
+            <td>One shot, right-handed shooter, still camera</td>
+          </tr>
+          <tr>
+            <td>side_shooter2_01</td>
+            <td>3.4 min</td>
+            <td>Side</td>
+            <td>Multiple shots, still camera, rim near the top edge of the frame</td>
+          </tr>
+          <tr>
+            <td>wide_shooter3_01</td>
+            <td>2.5 min</td>
+            <td>Wide, far away</td>
+            <td>Multiple shots, small shooter, bright windows behind</td>
+          </tr>
+          <tr>
+            <td>wide_shooter4_01</td>
+            <td>3.9 min</td>
+            <td>Wide, far away</td>
+            <td>Multiple shots, shooter in dark clothes, bright windows behind</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>The YOLO model was trained on [number] frames that we labeled with boxes for the basketball and the rim, split
+        into [number] training frames and [number] validation frames. [Add where the frames came from.]</p>
+
+      <h3>Code: Written vs. Borrowed</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Borrowed (existing libraries and models)</th>
+            <th>Implemented by the team</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>MediaPipe Pose Landmarker (heavy) and its drawing functions; Ultralytics YOLO26s (trained by the team on
+              our own labels); OpenCV for video reading, drawing, and windows; NumPy for vector math</td>
+            <td>Pixel conversion and angle calculations; torso-length scaling; finding releases and setups for multiple
+              shots; form rubric and pass/fail checks; shot tracker zones and make/miss logic; matching pose shots to
+              tracker attempts; combining results into the four categories; on-screen values and results window
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Form Analysis Test</h3>
+      <p>We first tested the form part on a slow-motion side-view coaching clip of one jump shot. The setup frame was
+        found at frame 100 (about 3.3 seconds in), which matches the deepest crouch in the video.</p>
+      <table>
+        <caption>Form results on the coaching clip</caption>
+        <thead>
+          <tr>
+            <th>Check</th>
+            <th>Value</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Elbow bend (setup)</td>
+            <td>87.0 degrees</td>
+            <td>Pass</td>
+          </tr>
+          <tr>
+            <td>Knee bend (setup)</td>
+            <td>88.4 degrees</td>
+            <td>Pass</td>
+          </tr>
+          <tr>
+            <td>Torso lean (setup / release)</td>
+            <td>11.9 / 0.3 degrees</td>
+            <td>Pass</td>
+          </tr>
+          <tr>
+            <td>Jump height</td>
+            <td>Above the threshold</td>
+            <td>Pass</td>
+          </tr>
+          <tr>
+            <td>Arm extension (release)</td>
+            <td>151.9 degrees</td>
+            <td>Fail</td>
+          </tr>
+          <tr>
+            <td>Release height</td>
+            <td>Wrist above nose</td>
+            <td>Pass</td>
+          </tr>
+          <tr>
+            <td>Follow-through</td>
+            <td>0 frames</td>
+            <td>Fail</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>This got 3/3 core checks and 2/4 other checks, so the shot was good form, which is what we expected for a
+        coaching video. The arm extension and follow-through both failed even though the shooter's arm looks straight.
+        We think this is because the arm isn't exactly sideways to the camera, so a straight arm looks a little bent in 2D.
+        This means 160 degrees might be too strict. Examples are shown in Figures 4 and 5.</p>
+
+      <h3>Make/Miss Test</h3>
+      <p>We tested the make/miss part on a made shot and an airball. Our first version of the make check looked for the
+        ball above the rim and lined up with it, and then below the rim. It called the made shot a miss, so we printed
+        the ball's position for each frame and saw that the ball was above the rim but about 4 pixels outside the rim's
+        edge, since it comes in on an arc from the side. The ball also went missing for frames 78 to 84 while it went
+        through the net. After we gave the "above the rim" check some extra room on each side, our first version
+        (make_miss_test.py) found the made shot as a make at frame 85, and the airball was still a miss (Figures 6 and
+        7).</p>
+      <p>When we ran the same two clips through the final shot tracker, it didn't count either attempt (Makes /
+        attempts: 0/0 on both), so both came out as Uncertain, even though you can see the ball go through the net in
+        Figure 6 and go way over the rim in Figure 7. Since this happened on both clips, the problem is probably in how
+        the tracker starts an attempt and not the make/miss check itself. We think the shooter zone (which is set up from
+        where the ball starts) is too big, so the ball never "leaves" the shooter zone and an attempt never starts. The
+        made-shot clip also has a defender and a camera that follows the shooter (Figure 12), which the tracker wasn't
+        made for, since the zones are only set up once at the start of the video. Fixing how the shooter zone is set up
+        is something we would work on next.</p>
+
+      <h3>Full System Test on Team Clips</h3>
+      <table>
+        <caption>Results on the team-recorded clips (compared to what we saw in the video)</caption>
+        <thead>
+          <tr>
+            <th>Clip</th>
+            <th>Actual shots</th>
+            <th>Shots found</th>
+            <th>Make/miss correct</th>
+            <th>Category correct</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>side_shooter1_01</td>
+            <td>1</td>
+            <td>[ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+          </tr>
+          <tr>
+            <td>side_shooter2_01</td>
+            <td>[ ]</td>
+            <td>[ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+          </tr>
+          <tr>
+            <td>wide_shooter3_01</td>
+            <td>[ ]</td>
+            <td>[ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+          </tr>
+          <tr>
+            <td>wide_shooter4_01</td>
+            <td>[ ]</td>
+            <td>[ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+          </tr>
+          <tr>
+            <td><strong>Total</strong></td>
+            <td>[ ]</td>
+            <td>[ ]</td>
+            <td>[ ]%</td>
+            <td>[ ]%</td>
+          </tr>
+          <tr>
+            <td>Random guess baseline</td>
+            <td>-</td>
+            <td>-</td>
+            <td>50%</td>
+            <td>25%</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>[Short paragraph on what happened: which clips worked, which didn't, and why. For example, side clips vs. wide clips.]</p>
+
+      <h3>Parameters</h3>
+      <p>Most of the parameters are the rubric thresholds. The elbow bend, upright torso, and jump height thresholds come
+        from the KU study <a href="#ref-5">[5]</a>, and the knee bend, arm extension, release height, and follow-through
+        thresholds come from the coaching tips <a href="#ref-6">[6]</a> <a href="#ref-7">[7]</a>. Then we checked them by
+        looking at the values on our test clips. We picked the other parameters by trying them out on our clips:</p>
+      <ul>
+        <li><strong>2 second window</strong> for merging releases and finding the setup: long enough to cover a whole
+          jump shot, but short enough that two different shots don't get merged.</li>
+        <li><strong>2 frames before and after</strong> the setup for the floor height, so one shaky frame doesn't mess
+          up the jump height.</li>
+        <li><strong>Near-rim margin (0.35 rim widths)</strong> and <strong>under-rim depth (1.5 rim widths)</strong> for
+          the shot tracker, picked after the 4 pixel problem in the Make/Miss Test.</li>
+        <li><strong>0.5 seconds</strong> before an attempt starts for matching a release to it, since the ball leaves the
+          shooter zone a little after the release.</li>
+      </ul>
+      <p>Since the arm extension threshold looked too strict, we changed it and ran all the shots again:</p>
+      <table>
+        <caption>Changing the arm extension threshold</caption>
+        <thead>
+          <tr>
+            <th>Arm extension threshold</th>
+            <th>Shots passing arm extension</th>
+            <th>Shots labeled good form</th>
+            <th>Category accuracy</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>160 degrees (starting value)</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ]%</td>
+          </tr>
+          <tr>
+            <td>150 degrees</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ]%</td>
+          </tr>
+          <tr>
+            <td>140 degrees</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ] / [ ]</td>
+            <td>[ ]%</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>[What changed: for example, lowering it lets more shots pass, and at some point it starts passing shots where the arm is
+        clearly bent.]</p>
+
+      <h3>Problems Found</h3>
+      <ul>
+        <li><strong>Slow playback:</strong> running the pose model and YOLO while the video was playing made the video
+          really slowed down, so we changed it to run everything first and then play the video back (see Output).</li>
+        <li><strong>Moving camera:</strong> in the made-shot game clip, the camera follows the shooter and moves closer.
+          This messed up the floor height and gave a negative jump height, and the rim box moved by about as much as the
+          rim's own width.</li>
+        <li><strong>Other players:</strong> the pose model only tracks one person, so it can end up tracking a defender
+          instead of the shooter.</li>
+        <li><strong>Edited videos:</strong> the drill video cuts to a new shot every 1 to 3 seconds, switches between front
+          and back views, and has text on top of the video, so we can't trust the rim position or the angles from
+          it.</li>
+        <li><strong>Screen recordings:</strong> one of our screen recordings recorded at twice the video's frame rate,
+          so every frame got saved twice, which changes the time between frames.</li>
+      </ul>
+
+      <h3>Trends</h3>
+      <p>The system works on clips that fit our scope: a still camera, one shooter, and a side view with the shooter,
+        ball, and rim all in the frame. In those clips, the setup and release frames match the video. This makes sense
+        because the angles are only right when the joints are sideways to the camera, and the shot tracker zones are only set
+        up once at the start, so they only work if the camera doesn't move. Most of the problems came from clips outside
+        of that scope. [Add: how the wide clips compared to the side clips, and if the results were what we expected.]
+        The arm extension threshold is the rubric value that most needs to be checked on more shots.</p>
+    </section>
+
+    <section>
+      <h2>Qualitative Results</h2>
+      <p>Below are examples of what the system outputs, both when it worked and when it didn't.</p>
+
+      <h3>Success Cases</h3>
+      <figure>
+        <img src="images/fig4_clip_setup.png" alt="clip.mp4 setup frame">
+        <figcaption>Figure 4. Coaching clip at the setup frame (deepest crouch) with the pose skeleton and live knee,
+          elbow, and torso angles drawn on it.</figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig5_clip_release.png" alt="clip.mp4 release frame">
+        <figcaption>Figure 5. Coaching clip at the release frame, where the shooting wrist is the highest.</figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig6_make_test_ball_through_net.png" alt="make_test ball going through the net">
+        <figcaption>Figure 6. Made-shot clip right as the ball goes through the net, with the ball and rim boxes, the
+          near-rim and under-rim zones, and the net-region motion in the corner.</figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig7_airball_test.png" alt="airball_test ball going over the top and results window">
+        <figcaption>Figure 7. Airball clip with the ball going way over the rim and off the top of the frame (top), and
+          the results window for the shot (bottom). The form part found the setup and release, but the tracker counted 0
+          attempts, so the result is Uncertain instead of a miss.</figcaption>
+      </figure>
+      <figure>
+        <div class="placeholder">Image placeholder</div>
+        <figcaption>Figure 8. side_shooter1_01 shot with the pose skeleton and the ball and rim boxes drawn on the same
+          frame.</figcaption>
+      </figure>
+      <figure>
+        <div class="placeholder">Image placeholder</div>
+        <figcaption>Figure 9. Results window for side_shooter2_01 listing each shot's values, outcome, and
+          category.</figcaption>
+      </figure>
+
+      <h3>Failure Cases</h3>
+      <figure>
+        <div class="placeholder">Image placeholder</div>
+        <figcaption>Figure 10. wide_shooter3_01 shot from far away, showing how small the shooter and rim are in the
+          frame.</figcaption>
+      </figure>
+      <figure>
+        <div class="placeholder">Image placeholder</div>
+        <figcaption>Figure 11. wide_shooter4_01, where the shooter is in dark clothes in front of bright windows
+          [describe what went wrong, for example, skeleton jumping around or ball not found].</figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig12_make_test_defender.png" alt="make_test shooter and defender">
+        <figcaption>Figure 12. Made-shot game clip at the release, with a defender guarding the shot and the camera
+          following the shooter. The tracker counted 0 attempts on this clip even though the shot went in.</figcaption>
+      </figure>
+    </section>
+
+    <section>
+      <h2>Conclusion</h2>
+      <p>This report has described a basketball shot tracker that grades a shooter's form separately from whether the
+        shot goes in. The system uses MediaPipe to find the shooter's body points, finds the setup and release of each
+        shot, checks the form with a rubric based on the KU study and coaching tips, uses a YOLO model we trained to
+        find the ball and rim for the make/miss, and puts each shot into one of four categories. It worked on clips with
+        a still camera and a side view, but had problems with moving cameras, other players, and shooters that were far
+        from the camera.</p>
+      <p>To make it better, we would collect and label more shots and train the random forest so the form grade is
+        learned from the data instead of just set thresholds, fix the arm extension threshold, track more than one
+        person so the shooter can be picked out from other players, try a 3D pose model so the angles don't depend on
+        where the camera is, fix how the shooter zone is set up, and track the rim every frame so a moving camera doesn't
+        break the shot tracker.</p>
+    </section>
+
+    <section>
+      <h2>Revised from Proposal</h2>
+      <p>A few things from the proposal were not done. The proposal planned to collect around 200 jump shots, have both
+        of us label each shot's form, and train a random forest <a href="#ref-2">[2]</a> on those labels to decide good
+        or poor form, then compare it to the rule-based rubric. It also planned to base the form criteria on footage of
+        Klay Thompson. One reason we didn't do these is that we wanted to lessen the scope of the project, since training
+        the YOLO model and testing everything on our clips took a lot more time than we thought it would. A random forest
+        also needs a lot of labeled shots to learn from, and we didn't have enough time to record and label that many. So
+        instead, we decided it was best to compare each shot's values to thresholds from the KU study and coaching tips,
+        which was the rule-based baseline in our proposal. This way the form grade is still based on what a study found
+        matters, it doesn't need any training data, and it's easy to see exactly which check passed or failed for each
+        shot, which is also what we used for the feedback tips. For the same reason, we based the rubric on the KU study
+        and coaching tips instead of Klay Thompson footage, since those gave us actual numbers to compare to instead of
+        one player's style.</p>
+    </section>
+
+    <section>
+      <h2>References</h2>
+      <ol>
+        <li id="ref-1">Google AI Edge: <a
+            href="https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker">Pose landmark detection
+            guide.</a></li>
+        <li id="ref-2">Scikit-learn: <a
+            href="https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.RandomForestClassifier.html">RandomForestClassifier
+            documentation.</a></li>
+        <li id="ref-3">Ultralytics YOLO: <a href="https://docs.ultralytics.com/">Ultralytics YOLO documentation.</a></li>
+        <li id="ref-4">OpenCV: <a href="https://opencv.org/">Open Source Computer Vision Library.</a></li>
+        <li id="ref-5">Cabarkapa, D., Fry, A. C., Cabarkapa, D. V., Myers, C. A., Jones, G. T., &amp; Deane, M. A.
+          (2022). <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC8822900">Kinetic and Kinematic Characteristics of
+            Proficient and Non-Proficient 2-Point and 3-Point Basketball Shooters.</a> Sports, 10(1). Summary: <a
+            href="https://news.ku.edu/news/article/2022/05/26/study-photographically-identifies-characteristics-make-proficient-basketball-scorers">KU
+            News.</a></li>
+        <li id="ref-6">adidas: <a
+            href="https://www.adidas.com/us/blog/how-to-shoot-a-basketball-3-steps-to-get-your-shot-down">How to Shoot a
+            Basketball: 3 Steps to Get Your Shot Down.</a></li>
+        <li id="ref-7">NRBA: Basketball tip on the 4 parts of proper shooting form. [Link to add.]</li>
+        <li id="ref-8">Paul's Online Notes: <a href="https://tutorial.math.lamar.edu/classes/calcii/dotproduct.aspx">Dot
+            Product.</a></li>
+        <li id="ref-9">Test clip sources: slow-motion coaching clip, made-shot game clip, airball clip, and drill video.
+          [Links to add.]</li>
+        <li id="ref-10">HomeCourt: <a href="https://www.homecourt.ai/faq/shotanalysis">About Shot Analysis.</a></li>
+        <li id="ref-11">Noah Basketball: <a
+            href="https://noahbasketball.com/blog/the-three-measurements-of-the-noah-shooting-system">The Three
+            Measurements of the Noah Shooting System.</a></li>
+      </ol>
+    </section>
+    <footer>Arthur De Souza and Shravya Sivanathan · Basketball Shot Tracker</footer>
+  </main>
+</body>
+
+</html>
+
